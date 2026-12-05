@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
-import { appendTurn, cleanText, consumeBudget, GATES, InputError, MAX_MESSAGE, modelMessages, newLedger, recordEvidence, renameLedger, sampleLedger, stubAnswer, summarize, type Ledger } from "./domain.ts";
+import { consumeBudget, GATES, InputError, sampleLedger, stubAnswer, summarize, type Ledger } from "./domain.ts";
+import { checkChatRequest, completeChat, ConflictError, ModelOutputError, newRoom, requireGeneration, updateRoomEvidence, updateRoomTitle, type RoomState } from "./room.ts";
 
 interface Env {
   AI: Ai;
@@ -9,7 +10,8 @@ interface Env {
   APP_ACCESS_KEY?: string;
 }
 const MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast" as const;
-const STATE_KEY = "ledger-v1";
+const STATE_KEY = "room-v2";
+const LEGACY_STATE_KEY = "ledger-v1";
 const MAX_BODY_BYTES = 12_000;
 const COOKIE = "release_ledger_session";
 const SESSION_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -38,8 +40,8 @@ async function readObject(request: Request): Promise<Record<string, unknown>> {
   if (typeof result !== "object" || result === null || Array.isArray(result)) throw new InputError("Expected a JSON object.");
   return result as Record<string, unknown>;
 }
-function snapshot(ledger: Ledger, mode: Env["AI_MODE"]) {
-  return { ledger, summary: summarize(ledger), gates: GATES, mode, model: mode === "stub" ? "Local deterministic stub" : MODEL };
+function snapshot(room: RoomState, mode: Env["AI_MODE"]) {
+  return { ledger: room.ledger, generation: room.generation, revision: room.revision, summary: summarize(room.ledger), gates: GATES, mode, model: mode === "stub" ? "Local deterministic stub" : MODEL };
 }
 
 /** Durable Object: one room per random browser session. All operations are sequenced, including LLM waits. */
@@ -52,51 +54,59 @@ export class ReleaseRoom extends DurableObject<Env> {
     try { return await operation; }
     catch (e) {
       if (e instanceof InputError) return error(e.message, 400);
+      if (e instanceof ConflictError) return error(e.message, 409);
       return error("The request could not be completed. Your recorded evidence is unchanged.", 503);
     }
   }
 
+  private async loadRoom(): Promise<RoomState> {
+    const stored = await this.ctx.storage.get<RoomState>(STATE_KEY);
+    if (stored) return stored;
+    const legacy = await this.ctx.storage.get<Ledger>(LEGACY_STATE_KEY);
+    const room = newRoom(legacy);
+    // Persist the generated release identity once, including on first read.
+    await this.ctx.storage.put(STATE_KEY, room);
+    if (legacy) await this.ctx.storage.delete(LEGACY_STATE_KEY);
+    return room;
+  }
+
   private async dispatch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
-    const ledger = (await this.ctx.storage.get<Ledger>(STATE_KEY)) ?? newLedger();
-    if (path === "/api/state" && request.method === "GET") return json(snapshot(ledger, this.env.AI_MODE));
+    const room = await this.loadRoom();
+    if (path === "/api/state" && request.method === "GET") return json(snapshot(room, this.env.AI_MODE));
     if (request.method !== "POST") return error("Method not allowed.", 405);
     const body = await readObject(request);
-    let next: Ledger;
+    // A stale tab cannot silently write into a reset or replaced release.
+    requireGeneration(room, body.generation);
+    let next: RoomState;
     switch (path) {
-      case "/api/evidence": next = recordEvidence(ledger, body.id, body.note); break;
-      case "/api/title": next = renameLedger(ledger, body.title); break;
-      case "/api/demo": next = sampleLedger(); break;
-      case "/api/reset": next = newLedger(); break;
+      case "/api/evidence": next = updateRoomEvidence(room, body.id, body.note); break;
+      case "/api/title": next = updateRoomTitle(room, body.title); break;
+      case "/api/demo": next = newRoom(sampleLedger()); break;
+      case "/api/reset": next = newRoom(); break;
       case "/api/chat": {
-        const question = cleanText(body.message, MAX_MESSAGE, "Message");
+        const checked = checkChatRequest(room, body);
+        // A successful retry is read-only and does not reserve another inference attempt.
+        if (checked.replay) return json(snapshot(room, this.env.AI_MODE));
         const budget = consumeBudget((await this.ctx.storage.get<number[]>("attempts")) ?? [], Date.now());
         await this.ctx.storage.put("attempts", budget.attempts);
         if (!budget.allowed) return error("Chat limit reached. Try again later.", 429);
-        let answer: string;
-        if (this.env.AI_MODE === "stub") {
-          answer = stubAnswer(ledger);
-        } else {
-          try {
-            const result = await this.env.AI.run(MODEL, {
-              messages: modelMessages(ledger, question),
-              max_tokens: 400,
-              temperature: 0.2,
-            });
-            if (!result || typeof result !== "object" || !("response" in result) || typeof result.response !== "string" || !result.response.trim()) {
-              return error("The model did not return a usable response. Please try again.", 502);
-            }
-            answer = result.response.trim().slice(0, 4000);
-          } catch {
-            return error("Workers AI is temporarily unavailable. Your evidence is unchanged.", 502);
-          }
+        try {
+          next = await completeChat(room, checked.request, async messages => {
+            if (this.env.AI_MODE === "stub") return { response: stubAnswer(room.ledger) };
+            return this.env.AI.run(MODEL, { messages, max_tokens: 400, temperature: 0.2 });
+          });
+        } catch (e) {
+          if (e instanceof ModelOutputError) return error(e.message, 502);
+          return error("Workers AI is temporarily unavailable. Your evidence is unchanged.", 502);
         }
-        next = appendTurn(ledger, question, answer);
         break;
       }
       default: return error("Not found.", 404);
     }
-    await this.ctx.storage.put(STATE_KEY, next);
+    // One durable write commits conversation, receipt and context metadata together.
+    // A failure before this write may still have consumed a provider inference attempt.
+    if (next !== room) await this.ctx.storage.put(STATE_KEY, next);
     return json(snapshot(next, this.env.AI_MODE));
   }
 }

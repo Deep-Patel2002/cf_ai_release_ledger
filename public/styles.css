@@ -83,3 +83,5 @@ footer{display:flex;justify-content:space-between;gap:10px;line-height:1.5;paddi
 @media(max-width:850px){main{padding:28px 20px 18px}.intro{display:block}.actions{margin-top:17px}.workspace{grid-template-columns:1fr}.statusbar{grid-template-columns:1fr 1fr}.release-name{grid-column:1/-1;border-bottom:1px solid var(--line)}.stat:nth-child(2){border-left:0}.conversation{min-height:260px;max-height:500px}.eyebrow{letter-spacing:.1em}.brand .eyebrow{display:none}}
 @media(max-width:480px){.statusbar{grid-template-columns:1fr}.stat{border-left:0;border-bottom:1px solid var(--line)}main{padding:22px 12px}.topbar{padding:0 12px}.runtime{font-size:10px}.panel-head,.gate-list,.panel-foot{padding-left:15px;padding-right:15px}.actions{gap:3px}footer{display:block}}
 @media(min-width:851px){.chat-panel{position:sticky;top:16px;align-self:start;min-height:600px}.chat-panel .conversation{min-height:240px;max-height:440px}}
+
+.msg-context{font-size:11px;color:#66746b;margin:2px 0 7px;font-variant-numeric:tabular-nums}.msg-context.stale{color:#a15b22;font-weight:650}

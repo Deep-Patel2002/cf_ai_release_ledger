@@ -3,6 +3,21 @@ let current = null;
 let busy = false;
 const draftNotes = new Map();
 let titleDraft = null;
+const PENDING_KEY = "release-ledger-pending-chat";
+let pendingChat = null;
+try {
+  const saved = JSON.parse(sessionStorage.getItem(PENDING_KEY) || "null");
+  if (saved && typeof saved.message === "string" && typeof saved.requestId === "string" && typeof saved.generation === "string") {
+    pendingChat = saved;
+  }
+} catch { /* Storage unavailable; retry remains available within this page. */ }
+function rememberPending(value) {
+  pendingChat = value;
+  try {
+    if (value) sessionStorage.setItem(PENDING_KEY, JSON.stringify(value));
+    else sessionStorage.removeItem(PENDING_KEY);
+  } catch { /* Continue without tab-level persistence. */ }
+}
 
 function el(tag, className, text) {
   const n = document.createElement(tag);
@@ -13,9 +28,13 @@ function el(tag, className, text) {
 async function api(path, body) {
   const result = await fetch("/api/" + path, body === undefined
     ? { credentials: "same-origin", cache: "no-store" }
-    : { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body), credentials: "same-origin" });
+    : { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ ...body, generation: body.generation ?? current?.generation }), credentials: "same-origin" });
   const data = await result.json().catch(() => ({}));
-  if (!result.ok) throw new Error(data.error || "Request failed (" + result.status + ").");
+  if (!result.ok) {
+    const error = new Error(data.error || "Request failed (" + result.status + ").");
+    error.status = result.status;
+    throw error;
+  }
   return data;
 }
 function showError(message) {
@@ -31,6 +50,9 @@ function setBusy(value) {
 function render() {
   if (!current) return;
   const {ledger, summary, gates, mode} = current;
+  if (pendingChat && pendingChat.generation !== current.generation) rememberPending(null);
+  // Recover an unacknowledged chat draft after a refresh, but never send it automatically.
+  if (pendingChat && !$("message").value) $("message").value = pendingChat.message;
   $("mode-label").textContent = mode === "stub" ? "Local test mode · No LLM" : "Workers AI · Llama 3.3";
   $("title").value = titleDraft ?? ledger.title;
   $("count").textContent = summary.recorded + " / " + summary.total;
@@ -81,20 +103,40 @@ function render() {
   }
   for (const message of ledger.messages) {
     const item = el("article", "msg " + message.role);
-    item.append(el("div", "msg-meta", message.role === "user" ? "You" : "Release Ledger"), el("div", "msg-content", message.content));
+    item.append(el("div", "msg-meta", message.role === "user" ? "You" : "Release Ledger"));
+    if (message.role === "assistant") {
+      const context = message.context;
+      if (context) {
+        const stale = context.revision !== current.revision;
+        item.append(el("div", stale ? "msg-context stale" : "msg-context",
+          "Evidence revision " + context.revision + " · " + context.recorded + "/" + context.total + " recorded" +
+          (stale ? " · Evidence has changed" : "")));
+      } else item.append(el("div", "msg-context", "Earlier reply · evidence revision unavailable"));
+    }
+    item.append(el("div", "msg-content", message.content));
     convo.append(item);
   }
   convo.scrollTop = convo.scrollHeight;
+}
+function adopt(snapshot) {
+  if (current && snapshot.generation !== current.generation) {
+    draftNotes.clear(); titleDraft = null;
+    rememberPending(null);
+  }
+  current = snapshot;
+  render();
 }
 async function run(action) {
   if (busy) return false;
   setBusy(true);
   showError("");
   try {
-    current = await action();
-    render();
+    adopt(await action());
     return true;
   } catch (error) {
+    if (error.status === 409) {
+      try { adopt(await api("state")); } catch { /* Preserve the original error. */ }
+    }
     showError(error.message || "Something went wrong.");
     return false;
   } finally { setBusy(false); }
@@ -112,8 +154,21 @@ $("title-form").addEventListener("submit", async (e) => {
 $("chat-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const message = $("message").value.trim();
-  if (!message) return;
-  const ok = await run(() => api("chat", {message}));
+  if (!message || !current || busy) return;
+  if (!pendingChat || pendingChat.message !== message || pendingChat.generation !== current.generation) {
+    rememberPending({ requestId: crypto.randomUUID(), generation: current.generation, message });
+  }
+  const request = pendingChat;
+  const ok = await run(async () => {
+    try {
+      const data = await api("chat", request);
+      rememberPending(null);
+      return data;
+    } catch (error) {
+      if (error.status === 409) rememberPending(null);
+      throw error;
+    }
+  });
   if (ok && $("message").value.trim() === message) $("message").value = "";
 });
 document.querySelectorAll("[data-prompt]").forEach(button => {
@@ -128,14 +183,15 @@ for (const [id, action] of [["demo", "demo"], ["reset", "reset"]]) {
       !confirm("Replace the current release evidence and conversation?")) return;
     void run(async () => {
       const result = await api(action, {});
-      draftNotes.clear(); titleDraft = null;
+      draftNotes.clear(); titleDraft = null; rememberPending(null);
+      $("message").value = "";
       return result;
     });
   });
 }
 $("export").addEventListener("click", () => {
   if (!current) return;
-  const data = { notice: "User-reported evidence. Not release approval.", release: current.ledger.title, evidence: current.ledger.evidence, summary: current.summary };
+  const data = { notice: "User-reported evidence. Not release approval.", release: current.ledger.title, evidenceRevision: current.revision, evidence: current.ledger.evidence, summary: current.summary };
   const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2) + "\n"], {type: "application/json"}));
   const link = el("a");
   link.href = url;

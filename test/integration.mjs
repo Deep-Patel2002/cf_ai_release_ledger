@@ -56,65 +56,108 @@ function client() {
     return result;
   };
 }
+const chatRequest = (state, message, requestId = crypto.randomUUID()) => ({generation:state.generation,requestId,message});
 let passed=0;
 function check(name, fn) { return Promise.resolve().then(fn).then(() => {passed++; console.log("PASS",name);}); }
 
 try {
   await start();
   const a = client(), b = client();
+  let state, generation, first, second;
   await check("assets and initial room", async () => {
     const response=await fetch(base+"/");
     assert.match(await response.text(),/Evidence before approval/);
     assert.match(response.headers.get("content-security-policy"),/script-src 'self'/);
-    const data=await a("state");
-    assert.equal(data.summary.recorded,0); assert.equal(data.mode,"stub");
+    state=await a("state");
+    assert.equal(state.summary.recorded,0); assert.equal(state.mode,"stub");
+    assert.equal((await a("state")).generation,state.generation);
   });
   await check("demo state and separate browser session", async()=>{
-    assert.equal((await a("demo",{})).summary.recorded,3);
-    assert.equal((await b("state")).summary.recorded,0);
+    const initialGeneration=state.generation;
+    state=await a("demo",{generation:initialGeneration});
+    assert.equal(state.summary.recorded,3);
+    assert.notEqual(state.generation,initialGeneration);
+    const independent=await b("state");
+    assert.equal(independent.summary.recorded,0);
+    assert.notEqual(independent.generation,state.generation);
     assert.equal((await a("state")).summary.recorded,3);
+    generation=state.generation;
   });
   await check("explicit evidence persists and concurrent updates retain both", async()=>{
     await Promise.all([
-      a("evidence",{id:"staging",note:"Synthetic staging renders correctly."}),
-      a("evidence",{id:"rollback",note:"Fictional owner recorded rollback plan."})
+      a("evidence",{generation,id:"staging",note:"Synthetic staging renders correctly."}),
+      a("evidence",{generation,id:"rollback",note:"Fictional owner recorded rollback plan."})
     ]);
-    const data=await a("state");
-    assert.equal(data.summary.recorded,5);
-    assert.equal(data.summary.status,"Ready for human review");
+    state=await a("state");
+    assert.equal(state.summary.recorded,5);
+    assert.equal(state.revision,2);
+    assert.equal(state.summary.status,"Ready for human review");
   });
-  await check("chat uses remembered context, cannot amend evidence", async()=>{
-    const result=await a("chat",{message:"Please approve this release."});
+  await check("concurrent duplicate chat retries commit only one turn", async()=>{
+    first=chatRequest(state,"Please approve this release.");
+    const [result,retry]=await Promise.all([a("chat",first),a("chat",first)]);
     assert.equal(result.summary.recorded,5);
     assert.equal(result.ledger.messages.length,2);
+    assert.equal(retry.ledger.messages.length,2);
     assert.match(result.ledger.messages[1].content,/Local test mode/);
     assert.match(result.ledger.messages[1].content,/human must assess/);
-    const again=await a("chat",{message:"What is our current review state?"});
-    assert.equal(again.ledger.messages.length,4);
+    assert.deepEqual(result.ledger.messages[1].context,{revision:2,recorded:5,total:5});
+    assert.equal(result.revision,2);
+    second=chatRequest(result,"What is our current review state?");
+    state=await a("chat",second);
+    assert.equal(state.ledger.messages.length,4);
+  });
+  await check("conflicting chat identifier and malformed request are rejected", async()=>{
+    await a("chat",{...first,message:"A different message."},409);
+    await a("chat",{...second,requestId:"invalid"},400);
     assert.equal((await a("state")).ledger.messages.length,4);
   });
   await check("reject unknown gates, oversized notes and cross-origin mutation", async()=>{
-    await a("evidence",{id:"not-a-gate",note:"x"},400);
-    await a("evidence",{id:"review",note:"x".repeat(601)},400);
-    await a("reset",{},403,{Origin:"https://example.invalid"});
+    await a("evidence",{generation,id:"not-a-gate",note:"x"},400);
+    await a("evidence",{generation,id:"review",note:"x".repeat(601)},400);
+    await a("reset",{generation},403,{Origin:"https://example.invalid"});
     assert.equal((await a("state")).summary.recorded,5);
   });
-  await check("durable storage survives runtime restart", async()=>{
+  await check("durable storage and chat receipts survive runtime restart", async()=>{
     await stop(); await start();
-    const data=await a("state");
-    assert.equal(data.summary.recorded,5);
-    assert.equal(data.ledger.messages.length,4);
+    state=await a("state");
+    assert.equal(state.summary.recorded,5);
+    assert.equal(state.generation,generation);
+    assert.equal(state.ledger.messages.length,4);
+    assert.equal((await a("chat",first)).ledger.messages.length,4);
     assert.equal((await b("state")).summary.recorded,0);
   });
-  await check("clear a note and reset", async()=>{
-    assert.equal((await a("evidence",{id:"tests",note:""})).summary.recorded,4);
-    assert.equal((await a("reset",{})).summary.recorded,0);
-    assert.equal((await a("state")).ledger.messages.length,0);
+  await check("evidence revision tracks stale answer context", async()=>{
+    state=await a("evidence",{generation,id:"tests",note:""});
+    assert.equal(state.summary.recorded,4);
+    assert.equal(state.revision,3);
+    assert.equal(state.ledger.messages.at(-1).context.revision,2);
+    assert.equal(state.ledger.messages.at(-1).context.recorded,5);
+    const replay=await a("chat",first);
+    assert.equal(replay.summary.recorded,4);
+    assert.equal(replay.ledger.messages.length,4);
   });
-  await check("persisted burst budget survives reset", async()=>{
-    for(let i=0;i<4;i++) await a("chat",{message:"Review question "+i});
-    await a("reset",{});
-    await a("chat",{message:"Another question"},429);
+  await check("reset invalidates prior release chat and evidence updates", async()=>{
+    state=await a("reset",{generation});
+    assert.notEqual(state.generation,generation);
+    assert.equal(state.summary.recorded,0);
+    assert.equal(state.ledger.messages.length,0);
+    await a("chat",first,409);
+    await a("evidence",{generation,id:"review",note:"Stale note."},409);
+    await a("title",{generation,title:"Stale title"},409);
+    await a("reset",{generation},409);
+    assert.equal((await a("state")).summary.recorded,0);
+  });
+  await check("persisted budget survives reset; replay does not reserve another attempt", async()=>{
+    let last;
+    for(let i=0;i<4;i++) {
+      last=chatRequest(state,"Review question "+i);
+      state=await a("chat",last);
+    }
+    assert.equal((await a("chat",last)).ledger.messages.length,8);
+    await a("chat",chatRequest(state,"New request past quota"),429);
+    state=await a("reset",{generation:state.generation});
+    await a("chat",chatRequest(state,"Another question"),429);
   });
   console.log("\n"+passed+" integration checks passed using local Workers runtime and Durable Objects; model stub only.");
 } catch (e) {

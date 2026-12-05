@@ -18,6 +18,8 @@ A release coordinator records observations for five verification gates, then ask
 
 The frontend does not depend on an external framework, and no API credential is embedded in the browser.
 
+**Engineering iteration:** The [prompt history](PROMPTS.md) includes an actual design review followed by implemented retry deduplication, stale-release handling, evidence revisions, model-response validation and verification. [See an earlier AI answer marked stale after an evidence edit.](docs/stale-context.png)
+
 ## Try it locally (no Cloudflare account needed)
 
 Prerequisite: Node.js 22.13+ and npm.
@@ -65,12 +67,14 @@ flowchart LR
 2. Evidence changes are explicit user actions validated by a deterministic domain model. The object derives the readiness status from saved gates.
 3. A chat turn reads the latest evidence and a bounded conversation window, invokes Workers AI, and appends the resulting turn only after a valid response.
 4. The Worker returns the updated snapshot. Chat cannot modify gates, and all release decisions remain human-owned.
-5. The Durable Object sequences operations so parallel edits and model calls cannot overwrite each other. Persistent request budgets limit chat bursts and survive ledger resets.
+5. The Durable Object sequences operations so independent edits and model calls do not overwrite each other. Each chat has a client request ID; the object persists its completed receipt and turn together. Duplicate successful requests return the current snapshot.
+6. Release generations reject old-tab mutations after a reset, while evidence revisions identify the context of each new assistant reply. Persistent request budgets limit chat bursts and survive resets.
 
 ### Key files
 
 - [src/domain.ts](src/domain.ts) — validation, evidence transitions, deterministic status, history bounds and model context.
 - [src/index.ts](src/index.ts) — Worker routing, Durable Object, Workers AI binding, state persistence, demo access gate and response limits.
+- [src/room.ts](src/room.ts) — versioned room state, generation checks, bounded receipts, evidence revisions and model-response validation.
 - [public/](public/) — accessible responsive browser UI.
 - [test/](test/) — domain tests and local runtime integration checks.
 - [wrangler.jsonc](wrangler.jsonc) — Cloudflare bindings, migration and assets.
@@ -86,11 +90,21 @@ npm run test:e2e
 npm run build
 ```
 
-The test suite covers empty and complete checklists, explicit evidence updates, invalid input handling, context memory, session separation, concurrent edits, persistence across a runtime restart, reset behavior, and a persisted chat budget. CI runs the tests and Worker dry-run build.
+The test suite covers empty and complete checklists, explicit evidence updates, invalid input handling, context memory, session separation, concurrent edits, persisted chat receipts across a runtime restart, conflicting request IDs, stale releases, historical evidence revisions, response-validation fixtures and a persisted chat budget. CI runs the tests and Worker dry-run build. The design iteration passed **19 unit tests and 10 runtime integration checks** locally.
+
+An optional browser test exercises a real successful response discarded by the client, same-ID retry after reload, stale-context labels, a two-tab reset, and mobile layout. In a separate terminal with the local stub-mode Worker running:
+
+```sh
+python -m pip install playwright
+python -m playwright install chromium
+python test/browser_smoke.py --url http://localhost:8787
+```
+
+Use a dedicated Python environment. The script only uses fictional data and does not call Workers AI.
 
 ## Trust boundaries and limitations
 
-This is an assignment demo, not an enterprise release-management system. Use fictional or non-sensitive data only. The model receives saved evidence and recent chat turns. User notes are not independently authenticated or verified. Neither the model nor the app makes a deployment decision or invokes any external operations. The model has no tools; its output is rendered as text. The database is isolated by random session identifiers, API mutations check same-origin requests, and input/history lengths and chat attempts are bounded. Live access is behind a shared demo password, not organizational identity or multi-tenant account authorization. A production implementation would use Cloudflare Access or another identity provider, appropriate retention/deletion policy, stronger account-level quotas, backups and monitoring. A reset clears this session's current ledger and chat; it is not a guarantee of platform-level data deletion. Session cookies expire after seven days, and stored data may outlive the cookie.
+This is an assignment demo, not an enterprise release-management system. Use fictional or non-sensitive data only. The model receives saved evidence and recent chat turns. User notes are not independently authenticated or verified. Neither the model nor the app makes a deployment decision or invokes any external operations. The model has no tools; its output is rendered as text. The database is isolated by random session identifiers, API mutations check same-origin requests, and input/history lengths and chat attempts are bounded. Live access is behind a shared demo password, not organizational identity or multi-tenant account authorization. A production implementation would use Cloudflare Access or another identity provider, appropriate retention/deletion policy, stronger account-level quotas, backups and monitoring. A reset clears this session's current ledger and chat; it is not a guarantee of platform-level data deletion. Session cookies expire after seven days, and stored data may outlive the cookie. The browser's tab-scoped session storage retains an unacknowledged chat draft for explicit retry; use non-sensitive inputs only. Successful chat deduplication is bounded to the last 32 receipts in the current release. It does not promise exactly-once inference: provider work can occur before a failed commit. A replaced release rejects its old-generation writes; concurrent changes to the same gate within one generation are last-writer-wins. Evidence revision labels are deterministic context metadata, not proof that the LLM's text is accurate.
 
 ## Cloudflare references
 
