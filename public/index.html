@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f4f0">
+  <title>Release Ledger — Evidence before approval</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" type="module"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="mark" aria-hidden="true">RL</span><div><strong>Release Ledger</strong><span class="eyebrow"> / release operations</span></div></div>
+    <div class="runtime"><span class="dot"></span><span id="mode-label">Connecting…</span></div>
+  </header>
+  <main>
+    <section class="intro">
+      <div><p class="eyebrow accent">STATEFUL AI WORKSPACE</p><h1>Evidence before approval.</h1><p class="intro-copy">Capture release evidence, find the missing pieces, and prepare a handoff for human review. Your ledger stays with this browser session.</p></div>
+      <div class="actions"><button id="demo" class="secondary" type="button">Load example</button><button id="reset" class="text-btn" type="button">Reset ledger</button></div>
+    </section>
+    <section class="statusbar" aria-label="Readiness status">
+      <div class="release-name"><label for="title">Release</label><form id="title-form" class="inline-form"><input id="title" maxlength="100" required value="Untitled release"><button class="secondary small" type="submit">Save</button></form></div>
+      <div class="stat"><span class="label">Evidence recorded</span><strong id="count">— / 5</strong><progress id="progress" max="5" value="0" aria-label="Evidence recorded"></progress></div>
+      <div class="stat status-stat"><span class="label">Review state</span><strong id="status" class="status-warn">Loading…</strong><span class="subtle">No automatic release approval</span></div>
+    </section>
+    <p id="notice" class="notice" role="status">Use fictional or non-sensitive inputs only. Evidence notes and recent messages are sent to the configured model when you chat.</p>
+    <div id="page-error" role="alert" class="error" hidden></div>
+    <div class="workspace">
+      <section class="panel evidence-panel" aria-labelledby="evidence-heading">
+        <div class="panel-head"><div><p class="eyebrow">01 / EVIDENCE</p><h2 id="evidence-heading">Verification checklist</h2><p>Record what you personally observed. Empty gates are unknown, not passed.</p></div></div>
+        <div id="gates" class="gate-list" aria-live="polite"></div>
+        <div class="panel-foot"><button id="export" class="secondary" type="button">Export handoff</button><span class="subtle">User-reported evidence · JSON</span></div>
+      </section>
+      <section class="panel chat-panel" aria-labelledby="chat-heading">
+        <div class="panel-head"><div><p class="eyebrow">02 / COORDINATION</p><h2 id="chat-heading">Ask the ledger</h2><p>Read-only assistant grounded in this release’s recorded context.</p></div><span class="pill">AI</span></div>
+        <div id="conversation" class="conversation" role="log" aria-label="Conversation" aria-live="polite"></div>
+        <div class="suggestions" aria-label="Suggested questions">
+          <button class="chip" data-prompt="Which evidence gates are still missing?" type="button">What’s missing?</button>
+          <button class="chip" data-prompt="Draft a short release handoff based only on my recorded evidence." type="button">Draft handoff</button>
+          <button class="chip" data-prompt="What questions should a human reviewer ask before approving this release?" type="button">Review questions</button>
+        </div>
+        <form id="chat-form" class="composer">
+          <label class="sr-only" for="message">Ask a question</label>
+          <textarea id="message" maxlength="1200" required rows="3" placeholder="Ask about the evidence or next review steps…"></textarea>
+          <div class="composer-actions"><span id="chat-status" class="subtle" role="status">Ready</span><button class="primary" id="send" type="submit">Send <span aria-hidden="true">↗</span></button></div>
+        </form>
+        <div class="ai-foot">Model output is advisory. Only a person can accept evidence or decide whether to release.</div>
+      </section>
+    </div>
+    <footer><span>Built with Cloudflare Workers · Durable Objects · Workers AI</span><span>Demo records are not independently verified.</span></footer>
+  </main>
+</body>
+</html>
